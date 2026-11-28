@@ -9,7 +9,7 @@ Finds the most-searched phrases in a niche on YouTube, shows proof (views of the
 
 ## Honest measurement (say this in the results)
 YouTube does not publish search counts. This skill uses two real signals:
-- **Search strength (0-100):** how few letters you need to type before YouTube autocompletes the exact phrase, plus its rank there. Fewer letters = more people search it. This is the same signal YouTube's own suggestions are built from.
+- **Search strength (0-100):** start at 100, take off 6 for every letter you must type after the first word before YouTube suggests the exact phrase, and 2 for every place it sits below the top of the suggestion list. Fewer letters and a higher place = more people search it. Phrase length doesn't count, so short popular phrases aren't pushed down by long ones. This is the same signal YouTube's own suggestions are built from.
 - **Video proof:** views of the top 20 results (proven audience), median views of the 20 newest (is it hot right now?), and how many 100k+ videos exist (competition).
 - **Opportunity** = strength × momentum, lowered when the top results are crowded.
 Never invent numbers. If a source failed, say which one and show what you have.
@@ -26,7 +26,7 @@ Write `ytresearch.py` from the Appendix (verbatim) to the working folder.
 1. **A shell that can reach YouTube** (Claude Code on the user's computer, or any machine with internet): test with `curl -s -o /dev/null -w "%{http_code}" "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=a"` (200 = OK). Video stats also need `yt-dlp` (`pip install yt-dlp` or `brew install yt-dlp`).
    `python3 ytresearch.py --seeds "seed one,seed two" --gl IN --hl en --top 25 --out research` (add `--include "iphone|shortcut"` / `--exclude "game|free fire"` to stay on-topic; `--quick` for a fast first pass). It takes 3-10 minutes. Output: `research/research.md` + `research.json`.
 2. **The user's computer through the desktop app** (`mcp__remote-devices__device_bash`, when present): run the same command there.
-3. **A browser tool** (built-in browser or Claude in Chrome), when no shell can reach YouTube (for example Claude's cloud workspace): open `https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=a`, then with the javascript tool run `window.__R = {seeds: ["seed one","seed two"], hl: "en", gl: "IN", top: 25, include: ""}` and then the whole `research_browser.js` from the Appendix. Poll `JSON.stringify({s: window.__R.status, p: window.__R.progress})` every ~20 s until `done`, then read `JSON.stringify(window.__R.results)`. For video proof of the top 8 phrases, open `https://www.youtube.com/results?search_query=<phrase>` and read the page text (views, upload age, channel), or use a connected search/scrape tool (e.g. Firecrawl) on that URL.
+3. **A browser tool** (Claude in Chrome or the built-in browser), when no shell can reach YouTube (for example Claude's cloud workspace): open **https://example.com** (a plain page; don't run it on the suggestqueries page itself - browsers block `fetch` there, the script loads YouTube's suggestions as `<script>` JSONP instead). With the javascript tool run `window.__R = {seeds: ["seed one","seed two"], hl: "en", gl: "IN", top: 25, include: "", exclude: ""}` and then the whole `research_browser.js` from the Appendix. Poll `JSON.stringify({s: window.__R.status, p: window.__R.progress, f: window.__R.failed || 0})` every ~20 s until `done` (about 30-60 s per seed), then read `JSON.stringify(window.__R.results.map(d => [d.phrase, d.strength, d.letters_typed, d.rank, d.seen]))`. If the built-in browser blocks the script requests, use Claude in Chrome. For video proof of the top 8 phrases, open `https://www.youtube.com/results?search_query=<phrase>` and run `JSON.stringify([...document.querySelectorAll('ytd-video-renderer')].slice(0, 20).map(e => e.querySelector('#video-title')?.textContent.trim() + ' | ' + [...e.querySelectorAll('#metadata-line span')].map(x => x.textContent).join(' · ')))` (title | views · age). For recent momentum, also open the same search with `&sp=EgIIBA%3D%3D` (YouTube's "Upload date: This month" filter; YouTube no longer sorts search results by upload date) and take the median views of those. Or read the page text, or use a connected search/scrape tool on that URL.
 4. If none of these exist, say so plainly and ask the user to open the chat in the Claude desktop app (or Claude Code). Don't guess demand from memory.
 
 ## Step 3 - Turn data into ideas (your judgment + the data)
@@ -49,7 +49,7 @@ Deliver the script in the reply (or as a doc if the user wants to keep/share it)
 - **All strengths are 0:** the phrases are too long/rare. Use shorter seeds ("iphone battery" not "how to fix iphone battery drain fast 2026").
 - **Results in the wrong language/region:** set `--gl` (country code, e.g. IN, US, GB) and `--hl` (en, hi).
 - **Too many off-topic phrases:** use `--include` with a regex of must-have words and `--exclude` for unwanted ones.
-- **Browser route: fetch fails:** make sure the tab is on suggestqueries.google.com (same site), then run again. If the site asks for access, approve it in the browser prompt.
+- **Browser route: no results / `failed` count high:** run it from https://example.com, not the suggest page. If the built-in browser blocks the script requests, switch to Claude in Chrome. If a site asks for access, approve it in the browser prompt.
 
 ## Appendix
 
@@ -59,7 +59,7 @@ Deliver the script in the reply (or as a doc if the user wants to keep/share it)
 """ytresearch - free YouTube demand research (no API key). Needs internet to YouTube + yt-dlp for the video stats.
 Usage: python3 ytresearch.py --seeds "iphone tricks,battery drain" [--hl en --gl IN --top 25 --out research] [--no-videos]
 What it measures (YouTube publishes no search volumes, so these are honest proxies):
-  strength  0-100  how early YouTube autocompletes the exact phrase (fewer letters typed = searched more) + its rank there
+  strength  0-100  100 minus 6 per letter typed after the first word before YouTube suggests the exact phrase, minus 2 per place below the top
   seen      how many different expansions suggested it (breadth of demand)
   top_views / median_views   views of the top 20 results for that phrase (proven audience)
   recent_views               median views of the 20 newest videos (is it trending NOW?)
@@ -101,12 +101,14 @@ def expand(seeds, hl, gl, deep=True):
 
 def strength(phrase, hl, gl):
     """typed letters needed before YouTube suggests this exact phrase (strict). 0-100, higher = more searched."""
-    first = max(3, len(phrase.split()[0]) if phrase.split() else 3)
-    for L in range(min(first, len(phrase)), len(phrase) + 1):
+    # 100, minus 6 per letter typed after the first word, minus 2 per place below the top of the list.
+    # Phrase length doesn't count, so long phrases aren't favoured over short popular ones.
+    first = min(len(phrase), max(3, len(phrase.split()[0]) if phrase.split() else 3))
+    for L in range(first, len(phrase) + 1):
         res = suggest(phrase[:L], hl, gl)
         if phrase in res:
-            pos = res.index(phrase); frac = L / len(phrase)
-            return round(max(0, 100 * (1 - frac) + 12 * (1 - pos / 10)), 1), L, pos
+            pos = res.index(phrase)
+            return float(max(0, 100 - 6 * (L - first) - 2 * pos)), L, pos
     return 0.0, None, None
 
 def ytsearch(q, n=20, by_date=False):
@@ -157,7 +159,7 @@ def main():
         for i, d in enumerate(cand, 1):
             f.write("| %d | %s | %s | %s | %d | %s | %s | %s | %s | %s |\n" % (i, d["phrase"], d["strength"], d["letters_typed"], d["seen"], "{:,}".format(d.get("top_views", 0)),
                     "{:,}".format(d.get("median_views", 0)), "{:,}".format(d.get("recent_views", 0)), d.get("big_videos", "-"), d["opportunity"]))
-        f.write("\nStrength = how early YouTube autocompletes the exact phrase (a proxy: YouTube does not publish search counts).\n")
+        f.write("\nStrength = 100, minus 6 per letter typed after the first word before YouTube suggests the exact phrase, minus 2 per place below the top (a proxy: YouTube does not publish search counts).\n")
     print(open(os.path.join(a.out, "research.md"), encoding="utf-8").read())
 
 if __name__ == "__main__": main()
@@ -165,24 +167,28 @@ if __name__ == "__main__": main()
 
 ### research_browser.js
 ```javascript
-// Run in a browser tab opened at https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=a  (same origin, so fetch works)
-// 1st call: window.__R = {seeds:["iphone tricks"], hl:"en", gl:"IN"}; then paste this whole script. Poll window.__R.status until "done".
+// Run in a browser tab opened at https://example.com (a plain page; YouTube's suggest service is loaded as <script> JSONP, which browsers allow - fetch() from the suggest page is blocked).
+// 1st call: window.__R = {seeds:["iphone tricks"], hl:"en", gl:"IN", top:25, include:""}; then paste this whole script. Poll window.__R.status until "done".
 (async () => {
-  const R = window.__R; R.status = "expanding"; R.cache = R.cache || {}; const L = "abcdefghijklmnopqrstuvwxyz".split("");
-  const sug = async q => { if (R.cache[q]) return R.cache[q];
-    for (let i = 0; i < 3; i++) { try { const r = await fetch(`/complete/search?client=firefox&ds=yt&hl=${R.hl}&gl=${R.gl}&q=${encodeURIComponent(q)}`);
-      const j = JSON.parse(await r.text()); return R.cache[q] = j[1].map(s => s.toLowerCase()); } catch (e) { await new Promise(r => setTimeout(r, 1500)); } }
-    return R.cache[q] = []; };
+  const R = window.__R; R.status = "expanding"; R.cache = R.cache || {}; const L = "abcdefghijklmnopqrstuvwxyz".split(""); let cbn = 0;
+  const jsonp = q => new Promise(res => { const name = "__sq" + (cbn++); const s = document.createElement("script"); let fin = false;
+    const done = v => { if (fin) return; fin = true; window[name] = () => {}; s.remove(); res(v); };
+    window[name] = d => done(d[1].map(x => (Array.isArray(x) ? x[0] : x).toLowerCase().trim())); s.onerror = () => done(null); setTimeout(() => done(null), 8000);
+    s.src = `https://suggestqueries.google.com/complete/search?client=youtube&ds=yt&hl=${R.hl}&gl=${R.gl}&jsonp=${name}&q=${encodeURIComponent(q)}`; document.head.appendChild(s); });
+  const sug = async q => { if (R.cache[q]) return R.cache[q]; for (let i = 0; i < 3; i++) { const v = await jsonp(q); if (v) return R.cache[q] = v; await new Promise(r => setTimeout(r, 1500 * (i + 1))); } R.failed = (R.failed || 0) + 1; return R.cache[q] = []; };
   const T = ["{s}", "how to {s}", "{s} kaise", "best {s}", "{s} for", "{s} not working", "why {s}", "{s} tips", "{s} vs", "{s} hindi"];
   let qs = []; for (const s of R.seeds) { T.forEach(t => qs.push(t.replace("{s}", s))); L.forEach(l => qs.push(s + " " + l)); }
   const pool = {}; for (let i = 0; i < qs.length; i += 8) { const res = await Promise.all(qs.slice(i, i + 8).map(sug));
-    res.forEach(arr => arr.forEach((p, pos) => { const d = pool[p] = pool[p] || {phrase: p, seen: 0, best_pos: 99}; d.seen++; d.best_pos = Math.min(d.best_pos, pos); })); R.progress = `${i}/${qs.length}`; }
-  let c = Object.values(pool).filter(d => !R.include || new RegExp(R.include).test(d.phrase)).sort((a, b) => b.seen - a.seen || a.best_pos - b.best_pos).slice(0, R.top3 || 60);
+    res.forEach(arr => arr.forEach((p, pos) => { const d = pool[p] = pool[p] || {phrase: p, seen: 0, best_pos: 99}; d.seen++; d.best_pos = Math.min(d.best_pos, pos); })); R.progress = `${i + 8}/${qs.length}`; }
+  let c = Object.values(pool).filter(d => (!R.include || new RegExp(R.include).test(d.phrase)) && !(R.exclude && new RegExp(R.exclude).test(d.phrase)))
+    .sort((a, b) => b.seen - a.seen || a.best_pos - b.best_pos).slice(0, Math.max((R.top || 25) * 3, 40));
   R.status = "scoring";
-  for (const d of c) { const p = d.phrase, first = Math.max(3, p.split(" ")[0].length); d.strength = 0;
-    for (let n = Math.min(first, p.length); n <= p.length; n++) { const r = await sug(p.slice(0, n)); const k = r.indexOf(p);
-      if (k >= 0) { d.letters_typed = n; d.strength = Math.round(Math.max(0, 100 * (1 - n / p.length) + 12 * (1 - k / 10)) * 10) / 10; break; } } }
+  // Strength 0-100: 100, minus 6 for every letter typed after the first word, minus 2 for every place below the top of the list.
+  // Phrase length does not count, so long phrases aren't favoured over short popular ones.
+  for (let i = 0; i < c.length; i += 4) { await Promise.all(c.slice(i, i + 4).map(async d => { const p = d.phrase, first = Math.min(p.length, Math.max(3, p.split(" ")[0].length)); d.strength = 0;
+    for (let n = first; n <= p.length; n++) { const r = await sug(p.slice(0, n)); const k = r.indexOf(p);
+      if (k >= 0) { d.letters_typed = n; d.rank = k + 1; d.strength = Math.max(0, 100 - 6 * (n - first) - 2 * k); break; } } })); R.progress = `scored ${Math.min(i + 4, c.length)}/${c.length}`; }
   R.results = c.filter(d => d.strength > 0).sort((a, b) => b.strength - a.strength || b.seen - a.seen).slice(0, R.top || 25);
   R.pool_size = Object.keys(pool).length; R.queries = Object.keys(R.cache).length; R.status = "done";
-})();
+})().catch(e => { window.__R.status = "error: " + e; });
 ```
